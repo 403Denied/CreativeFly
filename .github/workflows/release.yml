@@ -1,0 +1,133 @@
+# Builds and publishes a GitHub release whenever mod_version in gradle.properties
+# changes, on the default branch or on a Minecraft-version maintenance branch.
+#
+# Branching: when minecraft_version changes on the default branch, the last commit
+# for the previous Minecraft version is saved as the branch "mc/<old version>",
+# so older versions can still get fixes. Pushing a version bump to an mc/* branch
+# releases it as well (without marking it "Latest").
+#
+# Release tags formatted "<mod_version>+<minecraft_version>"
+
+name: release
+
+on:
+  push:
+    branches:
+      - main
+      - 'mc/**'
+    paths:
+      - gradle.properties
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  branch:
+    name: save previous Minecraft version branch
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: create mc/<old version> branch if minecraft_version changed
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          prop() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" | tr -d '\r[:space:]'; }
+
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "No previous commit to compare against."; exit 0
+          fi
+
+          old=$(git show "$BEFORE:gradle.properties" | prop minecraft_version)
+          new=$(prop minecraft_version < gradle.properties)
+          echo "minecraft_version: '$old' -> '$new'"
+
+          if [ -z "$old" ] || [ "$old" = "$new" ]; then
+            echo "Minecraft version unchanged."; exit 0
+          fi
+
+          branch="mc/$old"
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            echo "Branch $branch already exists, leaving it alone."
+          else
+            git push origin "$BEFORE:refs/heads/$branch"
+            echo "Created $branch at $BEFORE." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  release:
+    name: build and release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v4
+
+      - name: read version info
+        id: info
+        run: |
+          prop() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" gradle.properties | tr -d '\r[:space:]'; }
+          mod=$(prop mod_version)
+          mc=$(prop minecraft_version)
+          tag="$mod+$mc"
+          echo "mod=$mod" >> "$GITHUB_OUTPUT"
+          echo "mc=$mc" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Tag $tag already exists, nothing to release." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: validate gradle wrapper
+        if: steps.info.outputs.exists == 'false'
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: setup jdk
+        if: steps.info.outputs.exists == 'false'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: setup gradle
+        if: steps.info.outputs.exists == 'false'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: build
+        if: steps.info.outputs.exists == 'false'
+        run: |
+          chmod +x ./gradlew
+          ./gradlew build
+
+      - name: create release
+        if: steps.info.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.info.outputs.tag }}
+          MOD: ${{ steps.info.outputs.mod }}
+          MC: ${{ steps.info.outputs.mc }}
+          IS_DEFAULT: ${{ github.ref_name == github.event.repository.default_branch }}
+        run: |
+          shopt -s nullglob
+          jars=(build/libs/*.jar)
+          if [ ${#jars[@]} -eq 0 ]; then echo "No jars found in build/libs"; exit 1; fi
+
+          latest=false
+          [ "$IS_DEFAULT" = "true" ] && latest=true
+
+          gh release create "$TAG" "${jars[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "$MOD for Minecraft $MC" \
+            --generate-notes \
+            --latest="$latest"
+          echo "Released $TAG" >> "$GITHUB_STEP_SUMMARY"
